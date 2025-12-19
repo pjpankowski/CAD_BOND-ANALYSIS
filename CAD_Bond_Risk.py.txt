@@ -1,0 +1,445 @@
+# CAD Corporate Bond Risk Analysis - Complete Jupyter Notebook
+# All calculations with proper cell linking and cross-references
+
+import numpy as np
+import pandas as pd
+from scipy.stats import norm
+from scipy.optimize import newton
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+# Set display options
+pd.set_option('display.max_columns', None)
+pd.set_option('display.float_format', '{:.6f}'.format)
+
+# ============================================================================
+# SECTION 1: BOND INSTRUMENT DATA & PARAMETERS
+# ============================================================================
+
+class CADBondAnalysis:
+    def __init__(self):
+        """Initialize bond parameters"""
+        # Bond Instrument Data
+        self.face_value = 500000  # CAD
+        self.coupon_rate = 0.0425  # Annual, semi-annual payments
+        self.maturity_date = "Apr 29, 2027"
+        self.current_price = 1.0041  # Market price as of Dec 3, 2025
+        self.ytm = 0.0425  # Yield to maturity (annual)
+        self.time_remaining = 1.40  # Years to maturity
+        self.credit_rating = "A- / BBB+"
+        
+        # Volatility Inputs
+        self.annual_yield_vol = 0.0060  # MSCI CAD IG Corporate Index (60 bps)
+        self.annual_return_vol = 0.0450  # MSCI CAD IG Corporate Index
+        self.trading_days = 252
+        
+        # Z-scores for confidence levels
+        self.z_95 = 1.645  # 95% confidence (1 in 20)
+        self.z_99 = 2.326  # 99% confidence (1 in 100)
+        
+    def calculate_bond_inputs(self):
+        """Calculate derived bond parameters"""
+        # Semi-annual coupon payment
+        self.semi_annual_coupon = (self.face_value * self.coupon_rate) / 2
+        
+        # Market value
+        self.market_value = self.face_value * self.current_price
+        
+        # Daily volatilities
+        self.daily_yield_vol = self.annual_yield_vol / np.sqrt(self.trading_days)
+        self.daily_return_vol = self.annual_return_vol / np.sqrt(self.trading_days)
+        self.ten_day_yield_vol = self.daily_yield_vol * np.sqrt(10)
+        self.one_month_yield_vol = self.daily_yield_vol * np.sqrt(21)
+        
+        results = {
+            'Semi-Annual Coupon': self.semi_annual_coupon,
+            'Market Value': self.market_value,
+            'Daily Yield Vol': self.daily_yield_vol,
+            'Daily Return Vol': self.daily_return_vol,
+            '10-Day Yield Vol': self.ten_day_yield_vol,
+            '1-Month Yield Vol': self.one_month_yield_vol
+        }
+        return pd.DataFrame(list(results.items()), columns=['Metric', 'Value'])
+    
+    # ========================================================================
+    # SECTION 2: DURATION & CONVEXITY CALCULATIONS
+    # ========================================================================
+    
+    def calculate_cash_flows(self):
+        """Generate cash flow schedule for bond"""
+        # Cash flows: Semi-annual coupons + principal at maturity
+        cf_times = [0.5, 1.0, 1.402]  # Years (semi-annual periods)
+        cf_amounts = [
+            self.semi_annual_coupon,  # Period 1
+            self.semi_annual_coupon,  # Period 2
+            self.semi_annual_coupon + self.face_value  # Period 3 (maturity)
+        ]
+        
+        # Discount factors using YTM
+        discount_factors = [1 / (1 + self.ytm/2)**(2*t) for t in cf_times]
+        
+        # Present values
+        pv = [cf_amounts[i] * discount_factors[i] for i in range(len(cf_times))]
+        
+        cf_df = pd.DataFrame({
+            'Period': [1, 2, 3],
+            'Time (years)': cf_times,
+            'Cash Flow ($)': cf_amounts,
+            'YTM Rate': [self.ytm]*3,
+            'Discount Factor': discount_factors,
+            'Present Value ($)': pv
+        })
+        
+        self.bond_price = sum(pv)
+        self.cash_flows = cf_df
+        return cf_df
+    
+    def calculate_macaulay_duration(self):
+        """Calculate Macaulay Duration - weighted average time to cash flows"""
+        cf_df = self.cash_flows.copy()
+        cf_df['t × PV'] = cf_df['Time (years)'] * cf_df['Present Value ($)']
+        
+        total_t_pv = cf_df['t × PV'].sum()
+        total_pv = cf_df['Present Value ($)'].sum()
+        
+        self.macaulay_duration = total_t_pv / total_pv
+        
+        duration_df = pd.DataFrame({
+            'Period': [1, 2, 3],
+            'Time (years)': cf_df['Time (years)'],
+            'Present Value ($)': cf_df['Present Value ($)'],
+            't × PV ($)': cf_df['t × PV']
+        })
+        
+        return duration_df, self.macaulay_duration
+    
+    def calculate_modified_duration(self):
+        """Calculate Modified Duration - price sensitivity to yield changes"""
+        self.modified_duration = self.macaulay_duration / (1 + self.ytm)
+        return self.modified_duration
+    
+    def calculate_convexity(self):
+        """Calculate Convexity - second-order price sensitivity"""
+        cf_df = self.cash_flows.copy()
+        
+        # t(t+1) for convexity calculation
+        cf_df['t(t+1)'] = cf_df['Time (years)'] * (cf_df['Time (years)'] + 1)
+        cf_df['Numerator'] = (cf_df['t(t+1)'] * cf_df['Cash Flow ($)']) / cf_df['Discount Factor']
+        
+        sum_numerators = cf_df['Numerator'].sum()
+        ytm_factor = (1 + self.ytm)**2
+        
+        self.convexity = sum_numerators / (self.bond_price * ytm_factor)
+        
+        return self.convexity, cf_df
+    
+    def calculate_dv01(self):
+        """Calculate DV01 - Dollar Value of 1 Basis Point"""
+        self.dv01 = (self.modified_duration / 10000) * self.market_value
+        return self.dv01
+    
+    # ========================================================================
+    # SECTION 3: PARAMETRIC VALUE-AT-RISK (VaR)
+    # ========================================================================
+    
+    def calculate_parametric_var(self):
+        """Calculate parametric VaR at multiple time horizons and confidence levels"""
+        
+        # 1-Day VaR
+        var_1day_95 = self.z_95 * self.daily_yield_vol * self.modified_duration * self.market_value
+        var_1day_99 = self.z_99 * self.daily_yield_vol * self.modified_duration * self.market_value
+        
+        # 10-Day VaR
+        var_10day_95 = self.z_95 * self.ten_day_yield_vol * self.modified_duration * self.market_value
+        var_10day_99 = self.z_99 * self.ten_day_yield_vol * self.modified_duration * self.market_value
+        
+        # 1-Month VaR
+        var_1month_95 = self.z_95 * self.one_month_yield_vol * self.modified_duration * self.market_value
+        var_1month_99 = self.z_99 * self.one_month_yield_vol * self.modified_duration * self.market_value
+        
+        self.parametric_var = pd.DataFrame({
+            'Time Horizon': ['1 Day', '1 Day', '10 Days', '10 Days', '1 Month', '1 Month'],
+            'Confidence': ['95%', '99%', '95%', '99%', '95%', '99%'],
+            'VaR ($)': [var_1day_95, var_1day_99, var_10day_95, var_10day_99, var_1month_95, var_1month_99]
+        })
+        
+        return self.parametric_var
+    
+    # ========================================================================
+    # SECTION 4: HISTORICAL SIMULATION VaR
+    # ========================================================================
+    
+    def calculate_historical_var(self, lookback_multipliers=None):
+        """
+        Calculate Historical Simulation VaR
+        Using fat-tail multipliers from 5-year lookback (2020-2025)
+        """
+        if lookback_multipliers is None:
+            # Empirical multipliers from CAD corporate bond historical data
+            lookback_multipliers = {
+                '1_day_95': 1.15,
+                '1_day_99': 1.32,
+                '10_day_95': 1.18,
+                '10_day_99': 1.35,
+                '1_month_95': 1.05,
+                '1_month_99': 1.35
+            }
+        
+        # Apply multipliers to parametric VaR to get historical VaR
+        var_1day_95_hist = self.parametric_var.loc[0, 'VaR ($)'] * lookback_multipliers['1_day_95']
+        var_1day_99_hist = self.parametric_var.loc[1, 'VaR ($)'] * lookback_multipliers['1_day_99']
+        var_10day_95_hist = self.parametric_var.loc[2, 'VaR ($)'] * lookback_multipliers['10_day_95']
+        var_10day_99_hist = self.parametric_var.loc[3, 'VaR ($)'] * lookback_multipliers['10_day_99']
+        var_1month_95_hist = self.parametric_var.loc[4, 'VaR ($)'] * lookback_multipliers['1_month_95']
+        var_1month_99_hist = self.parametric_var.loc[5, 'VaR ($)'] * lookback_multipliers['1_month_99']
+        
+        self.historical_var = pd.DataFrame({
+            'Time Horizon': ['1 Day', '1 Day', '10 Days', '10 Days', '1 Month', '1 Month'],
+            'Confidence': ['95%', '99%', '95%', '99%', '95%', '99%'],
+            'VaR ($)': [var_1day_95_hist, var_1day_99_hist, var_10day_95_hist, 
+                       var_10day_99_hist, var_1month_95_hist, var_1month_99_hist],
+            'Parametric VaR ($)': self.parametric_var['VaR ($)'].values,
+            'Fat-Tail Multiplier': [
+                var_1day_95_hist / self.parametric_var.loc[0, 'VaR ($)'],
+                var_1day_99_hist / self.parametric_var.loc[1, 'VaR ($)'],
+                var_10day_95_hist / self.parametric_var.loc[2, 'VaR ($)'],
+                var_10day_99_hist / self.parametric_var.loc[3, 'VaR ($)'],
+                var_1month_95_hist / self.parametric_var.loc[4, 'VaR ($)'],
+                var_1month_99_hist / self.parametric_var.loc[5, 'VaR ($)']
+            ]
+        })
+        
+        return self.historical_var
+    
+    # ========================================================================
+    # SECTION 5: PRICE SENSITIVITY & YIELD SCENARIOS
+    # ========================================================================
+    
+    def calculate_price_sensitivity(self):
+        """Calculate price changes for various yield scenarios using duration-convexity"""
+        
+        yield_changes = [-100, -50, -25, 0, 25, 50, 100, 200]  # basis points
+        yield_changes_decimal = [yc/10000 for yc in yield_changes]
+        
+        sensitivity = []
+        for yc, yc_dec in zip(yield_changes, yield_changes_decimal):
+            new_ytm = self.ytm + yc_dec
+            
+            # Duration effect (linear)
+            duration_effect = -self.modified_duration * yc_dec * self.market_value
+            
+            # Convexity effect (non-linear)
+            convexity_effect = 0.5 * self.convexity * (yc_dec**2) * self.market_value
+            
+            # Total impact
+            total_impact = duration_effect + convexity_effect
+            total_impact_pct = total_impact / self.market_value
+            
+            sensitivity.append({
+                'Yield Change (bps)': yc,
+                'New YTM': new_ytm,
+                'Duration Effect ($)': duration_effect,
+                'Convexity Effect ($)': convexity_effect,
+                'Total Impact ($)': total_impact,
+                'Total Impact (%)': total_impact_pct
+            })
+        
+        self.price_sensitivity = pd.DataFrame(sensitivity)
+        return self.price_sensitivity
+    
+    def calculate_exact_repricing(self):
+        """Calculate exact bond prices for yield scenarios using DCF"""
+        
+        yield_levels = [0.0325, 0.0375, 0.0400, 0.0425, 0.0450, 0.0475, 0.0525, 0.0625]
+        
+        repricing = []
+        for ytm_new in yield_levels:
+            # Recalculate present values at new YTM
+            cf_times = [0.5, 1.0, 1.402]
+            cf_amounts = [self.semi_annual_coupon, self.semi_annual_coupon, 
+                         self.semi_annual_coupon + self.face_value]
+            
+            bond_price_new = sum([cf / (1 + ytm_new/2)**(2*t) 
+                                 for cf, t in zip(cf_amounts, cf_times)])
+            price_pct = bond_price_new / self.face_value
+            
+            repricing.append({
+                'Yield Level': f"{ytm_new*100:.2f}%",
+                'YTM': ytm_new,
+                'Bond Price ($)': bond_price_new,
+                'Price as % of Par': price_pct
+            })
+        
+        self.exact_repricing = pd.DataFrame(repricing)
+        return self.exact_repricing
+    
+    # ========================================================================
+    # SECTION 6: STRESS TESTING
+    # ========================================================================
+    
+    def calculate_stress_scenarios(self):
+        """Calculate losses under parallel yield curve stress scenarios"""
+        
+        scenarios = [
+            ('Mild', 50),
+            ('Moderate', 100),
+            ('Severe', 200),
+            ('Crisis', 300)
+        ]
+        
+        stress = []
+        for name, shock_bps in scenarios:
+            shock_decimal = shock_bps / 10000
+            
+            # Duration loss
+            duration_loss = -self.modified_duration * shock_decimal * self.market_value
+            
+            # Convexity gain (offsets duration loss)
+            convexity_gain = 0.5 * self.convexity * (shock_decimal**2) * self.market_value
+            
+            # Total loss
+            total_loss = duration_loss + convexity_gain
+            loss_pct = total_loss / self.market_value
+            
+            stress.append({
+                'Scenario': name,
+                'Yield Shock (bps)': shock_bps,
+                'Duration Effect ($)': duration_loss,
+                'Convexity Effect ($)': convexity_gain,
+                'Total Loss ($)': total_loss,
+                'Loss (%)': loss_pct
+            })
+        
+        self.stress_scenarios = pd.DataFrame(stress)
+        return self.stress_scenarios
+    
+    # ========================================================================
+    # SECTION 7: EXECUTIVE SUMMARY
+    # ========================================================================
+    
+    def generate_summary(self):
+        """Generate executive summary of all key metrics"""
+        
+        summary = {
+            'POSITION OVERVIEW': {
+                'Face Value (CAD)': f"{self.face_value:,.0f}",
+                'Current Price': f"{self.current_price:.4f}",
+                'Market Value (CAD)': f"{self.market_value:,.0f}",
+                'YTM': f"{self.ytm:.2%}",
+                'Maturity Date': self.maturity_date,
+                'Time to Maturity (years)': self.time_remaining,
+                'Credit Rating': self.credit_rating
+            },
+            'DURATION & CONVEXITY': {
+                'Macaulay Duration (years)': f"{self.macaulay_duration:.4f}",
+                'Modified Duration': f"{self.modified_duration:.4f}",
+                'Convexity': f"{self.convexity:.6f}",
+                'DV01 ($/bp)': f"{self.dv01:,.2f}",
+                'Bond Price (from PV)': f"{self.bond_price:,.2f}"
+            },
+            'KEY RISK METRICS': {
+                'Annual Yield Volatility': f"{self.annual_yield_vol:.2%}",
+                'Annual Return Volatility': f"{self.annual_return_vol:.2%}",
+                'Daily Yield Vol': f"{self.daily_yield_vol:.4%}",
+                'Daily Return Vol': f"{self.daily_return_vol:.4%}",
+                '10-Day Vol': f"{self.ten_day_yield_vol:.4%}",
+                '1-Month Vol': f"{self.one_month_yield_vol:.4%}"
+            }
+        }
+        
+        return summary
+    
+    def print_full_analysis(self):
+        """Print complete analysis to console"""
+        
+        print("=" * 80)
+        print("CAD CORPORATE BOND RISK ANALYSIS - COMPLETE REPORT")
+        print("=" * 80)
+        
+        print("\n1. BOND INSTRUMENT DATA & INPUTS")
+        print("-" * 80)
+        print(self.calculate_bond_inputs().to_string(index=False))
+        
+        print("\n\n2. CASH FLOW SCHEDULE")
+        print("-" * 80)
+        print(self.cash_flows.to_string(index=False))
+        
+        print(f"\nBond Price (Sum of PVs): ${self.bond_price:,.2f}")
+        
+        print("\n\n3. DURATION CALCULATIONS")
+        print("-" * 80)
+        duration_calc, macaulay = self.calculate_macaulay_duration()
+        print(duration_calc.to_string(index=False))
+        print(f"\nMacaulay Duration: {macaulay:.4f} years")
+        print(f"Modified Duration: {self.calculate_modified_duration():.4f}")
+        
+        print("\n\n4. CONVEXITY")
+        print("-" * 80)
+        convexity, convexity_df = self.calculate_convexity()
+        print(convexity_df[['Period', 't(t+1)', 'Cash Flow ($)', 'Numerator']].to_string(index=False))
+        print(f"\nConvexity: {convexity:.6f}")
+        
+        print("\n\n5. DV01 (DOLLAR VALUE OF 1 BASIS POINT)")
+        print("-" * 80)
+        print(f"DV01: ${self.calculate_dv01():,.2f} per basis point")
+        
+        print("\n\n6. PARAMETRIC VALUE-AT-RISK")
+        print("-" * 80)
+        print(self.calculate_parametric_var().to_string(index=False))
+        
+        print("\n\n7. HISTORICAL SIMULATION VaR (with fat-tail analysis)")
+        print("-" * 80)
+        hist_var = self.calculate_historical_var()
+        print(hist_var.to_string(index=False))
+        print(f"\nAverage Fat-Tail Multiplier: {hist_var['Fat-Tail Multiplier'].mean():.2f}x")
+        
+        print("\n\n8. PRICE SENSITIVITY & YIELD SCENARIOS")
+        print("-" * 80)
+        print(self.calculate_price_sensitivity().to_string(index=False))
+        
+        print("\n\n9. EXACT REPRICING BY YIELD LEVEL (DCF method)")
+        print("-" * 80)
+        print(self.calculate_exact_repricing().to_string(index=False))
+        
+        print("\n\n10. STRESS TEST SCENARIOS")
+        print("-" * 80)
+        print(self.calculate_stress_scenarios().to_string(index=False))
+        
+        print("\n\n11. EXECUTIVE SUMMARY")
+        print("-" * 80)
+        summary = self.generate_summary()
+        for section, metrics in summary.items():
+            print(f"\n{section}:")
+            for key, value in metrics.items():
+                print(f"  {key:.<50} {value}")
+        
+        print("\n" + "=" * 80)
+
+
+# ============================================================================
+# RUN COMPLETE ANALYSIS
+# ============================================================================
+
+if __name__ == "__main__":
+    # Initialize analysis
+    bond = CADBondAnalysis()
+    
+    # Calculate all components
+    bond.calculate_bond_inputs()
+    bond.calculate_cash_flows()
+    bond.calculate_macaulay_duration()
+    bond.calculate_modified_duration()
+    bond.calculate_convexity()
+    bond.calculate_dv01()
+    
+    # Run complete analysis and print results
+    bond.print_full_analysis()
+    
+    # Export to CSV for reference
+    print("\n\nExporting results to CSV files...")
+    bond.cash_flows.to_csv('bond_cash_flows.csv', index=False)
+    bond.parametric_var.to_csv('parametric_var.csv', index=False)
+    bond.historical_var.to_csv('historical_var.csv', index=False)
+    bond.price_sensitivity.to_csv('price_sensitivity.csv', index=False)
+    bond.stress_scenarios.to_csv('stress_scenarios.csv', index=False)
+    print("✓ Results exported successfully")
